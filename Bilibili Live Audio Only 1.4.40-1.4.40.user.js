@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Bilibili Live Audio Only 1.4.40
-// @name:zh-CN   哔哩哔哩直播纯音频模式 1.4.40
+// @name         Bilibili Live Audio Only 1.4.41
+// @name:zh-CN   哔哩哔哩直播纯音频模式 1.4.41
 // @namespace    https://bilibili-live-audio-only.userscript.local/
-// @version      1.4.40
+// @version      1.4.41
 // @description  Audio-only Bilibili live (bandwidth saving). Floating panel only, stream refresh, volume, screenshots, traffic, flv.js CDN fallbacks.
 // @description:zh-CN 哔哩哔哩直播纯音频（省流量）。仅悬浮窗、流刷新、音量、内存截图、流量；flv.js 多 CDN 回退。
 // @author       天冰致琴
@@ -62,6 +62,8 @@
     pipelineGeneration: null,
     livePlayer: null,
     nativeStopped: false,
+    nativeMuteState: null,
+    nativeGuardFails: 0,
     volume: 1,
     muted: false,
     coverUrl: '',
@@ -92,7 +94,7 @@
     }
     (console[level] || console.log).call(console, line);
   };
-  log('info', '脚本已加载', { version: '1.4.40', roomId: state.roomId });
+  log('info', '脚本已加载', { version: '1.4.41', roomId: state.roomId });
 
   function getRoomId() {
     const m = location.pathname.match(/^\/(?:blanc\/)?(\d+)(?:\/|$)/);
@@ -300,6 +302,49 @@
     });
   }
 
+  // 纯音频期间把原生播放器静音：即使 stopPlayback 被 B 站播放器的自动重连顶掉，
+  // 也不会出现“原生 + 纯音频”两路声音。
+  const nativeMuteWatch = new WeakSet();
+  function attachNativeMuteGuard(v) {
+    if (!v || nativeMuteWatch.has(v)) return;
+    nativeMuteWatch.add(v);
+    v.addEventListener('volumechange', () => {
+      if (!state.enabled) return;
+      if (!v.muted) { try { v.muted = true; } catch {} }
+    });
+  }
+  function forceNativeMuted() {
+    const v = getNativeVideo();
+    if (!v) return null;
+    if (!state.nativeMuteState) {
+      state.nativeMuteState = {
+        muted: Boolean(v.muted),
+        volume: Number.isFinite(v.volume) ? v.volume : 1,
+      };
+    }
+    attachNativeMuteGuard(v);
+    if (!v.muted) { try { v.muted = true; } catch {} }
+    return v;
+  }
+  function restoreNativeVolume() {
+    const saved = state.nativeMuteState;
+    state.nativeMuteState = null;
+    state.nativeGuardFails = 0;
+    if (!saved) return;
+    const apply = () => {
+      const v = getNativeVideo();
+      if (!v) return;
+      try {
+        v.muted = saved.muted;
+        if (Number.isFinite(saved.volume) && saved.volume > 0) v.volume = saved.volume;
+      } catch {}
+    };
+    apply();
+    // reload() 可能重建 video 元素，稍后再还原两次
+    setTimeout(apply, 300);
+    setTimeout(apply, 1200);
+  }
+
   // 仅用于开启时同步一下音量到纯音频播放器，不做关闭时还原
   function syncVolumeFromNative() {
     try {
@@ -310,14 +355,45 @@
     const v = getNativeVideo();
     if (v) {
       if (Number.isFinite(v.volume)) state.volume = v.volume;
-      state.muted = v.muted;
+      // 已被脚本静音时，用静音前的原始值
+      state.muted = state.nativeMuteState ? state.nativeMuteState.muted : v.muted;
     }
   }
   function stopNativePlayer() {
+    // 先静音兜底，再尝试停流
+    forceNativeMuted();
     const p = state.livePlayer || getLivePlayer();
     if (!p?.stopPlayback) throw new Error('无法调用 B站播放器 stopPlayback()');
     p.stopPlayback(); // 关键：真正省流量靠这里停掉视频流
     state.nativeStopped = true;
+  }
+  // 持续压制：B 站播放器 stopPlayback 后会自己重连，这里每轮再停一次
+  function guardNativePlayback() {
+    if (!state.enabled) return;
+    const v = forceNativeMuted();
+    if (!v) return;
+    if (v.paused) { state.nativeGuardFails = 0; return; }
+    state.nativeGuardFails += 1;
+    const p = state.livePlayer || getLivePlayer();
+    try {
+      p?.stopPlayback?.();
+      state.nativeStopped = true;
+    } catch {}
+    // 连续失败说明播放器在顶：直接暂停原生 video 元素止血
+    if (state.nativeGuardFails >= 2) {
+      try { v.pause(); } catch {}
+    }
+    if (state.nativeGuardFails <= 3) {
+      log('warn', '原生视频在纯音频模式下重新拉流，已压制', { attempts: state.nativeGuardFails });
+    }
+  }
+  function scheduleNativeGuard(gen) {
+    guardNativePlayback();
+    for (const ms of [300, 900, 1800, 3500, 6000]) {
+      setTimeout(() => {
+        if (gen === state.generation && state.enabled) guardNativePlayback();
+      }, ms);
+    }
   }
   function enterWebFullscreen(player = state.livePlayer || getLivePlayer()) {
     if (!player?.setFullscreenStatus) return false;
@@ -433,9 +509,15 @@
     }
     state.pipelineGeneration = null;
     if (state.mediaElement) {
-      try { state.mediaElement.pause(); } catch {}
-      state.mediaElement.remove();
+      const media = state.mediaElement;
       state.mediaElement = null;
+      // 先置空引用，避免媒体事件回调重新触发状态更新
+      try { media.pause(); } catch {}
+      try { media.muted = true; } catch {}
+      // 清掉 src 并 load()，立即中断 MSE 下载，防止旧流继续拉取
+      try { media.removeAttribute('src'); } catch {}
+      try { media.load(); } catch {}
+      try { media.remove(); } catch {}
     }
     updateAudioToolbar();
   }
@@ -626,16 +708,11 @@
   }
   function startWatchdog() {
     stopWatchdog();
-    // 防止原生视频又偷偷开始拉流
+    // 防止原生视频又偷偷开始拉流（B 站播放器 stopPlayback 后会自动重连）
     state.watchdogTimer = setInterval(() => {
       if (!state.enabled) return;
       suppressNativeErrorArtwork();
-      const v = getNativeVideo();
-      if (!v) return;
-      const src = v.currentSrc || v.src || '';
-      if (src.startsWith('blob:') && !v.paused) {
-        try { (state.livePlayer || getLivePlayer())?.stopPlayback?.(); state.nativeStopped = true; } catch {}
-      }
+      guardNativePlayback();
     }, CONFIG.watchdogMs);
   }
   function stopWatchdog() {
@@ -711,9 +788,10 @@
         livePlayer = await waitForLivePlayer();
         if (gen !== state.generation) return;
         state.livePlayer = livePlayer;
-        enterWebFullscreen(livePlayer);
         syncVolumeFromNative();
         stopNativePlayer(); // 尽早停视频流
+        // 全屏状态会让部分播放器自行恢复播放，放在停流之后设置
+        enterWebFullscreen(livePlayer);
         url = await getAudioOnlyUrl(state.roomId);
         if (gen !== state.generation || !state.connecting) return;
       } else {
@@ -734,6 +812,7 @@
       updateAudioToolbar();
       await playAudioMedia();
       startWatchdog();
+      scheduleNativeGuard(gen);
       scheduleRefresh(gen);
       updateButton();
     } catch (e) {
@@ -752,6 +831,7 @@
         try { state.livePlayer?.reload?.(); } catch {}
         state.nativeStopped = false;
       }
+      restoreNativeVolume();
       setStatus(`开启失败：${e?.message || e}`, 'error');
       console.error('[Bilibili Live Audio Only]', e);
     }
@@ -770,6 +850,7 @@
     updateAudioToolbar();
     clearReconnect();
     stopWatchdog();
+    restoreNativeVolume(); // 先解除静音兜底，再恢复原生视频
     if (state.refreshTimer) { clearTimeout(state.refreshTimer); state.refreshTimer = null; }
     destroyAudioPipeline();
     const player = state.livePlayer || getLivePlayer();
