@@ -1,10 +1,10 @@
 // ==UserScript==
-// @name         Bilibili Live Audio Only 1.4.41
-// @name:zh-CN   哔哩哔哩直播纯音频模式 1.4.41
+// @name         Bilibili Live Audio Only 1.4.50
+// @name:zh-CN   哔哩哔哩直播纯音频模式 1.4.50
 // @namespace    https://bilibili-live-audio-only.userscript.local/
-// @version      1.4.41
-// @description  Audio-only Bilibili live (bandwidth saving). Floating panel only, stream refresh, volume, screenshots, traffic, flv.js CDN fallbacks.
-// @description:zh-CN 哔哩哔哩直播纯音频（省流量）。仅悬浮窗、流刷新、音量、内存截图、流量；flv.js 多 CDN 回退。
+// @version      1.4.50
+// @description  Audio-only Bilibili live. Compact panel, enlarge chat 0-100, font scale, auto FS, hide cover, screenshots, traffic, flv.js fallbacks.
+// @description:zh-CN 哔哩哔哩直播纯音频。折叠条；Chat放大0-100；字号可调；自动全屏；隐藏封面；截图；流量显示等。
 // @author       天冰致琴
 // @license      MIT
 // @match        https://live.bilibili.com/*
@@ -74,6 +74,20 @@
     generation: 0,
     buttonVisible: Boolean(GM_getValue('pageButtonVisible', true)),
     autoStartAudioOnly: Boolean(GM_getValue('autoStartAudioOnly', false)),
+    autoFullscreen: Boolean(GM_getValue('autoFullscreen', true)),
+    hideCover: Boolean(GM_getValue('hideCover', false)),
+    chatEnlargeLevel: (() => {
+      // 兼容旧版 boolean
+      const old = GM_getValue('chatEnlarged', null);
+      if (old === true) return 100;
+      if (old === false) return 0;
+      const v = Number(GM_getValue('chatEnlargeLevel', 0));
+      return Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : 0;
+    })(),
+    chatFontScale: (() => {
+      const v = Number(GM_getValue('chatFontScale', 1.5));
+      return Number.isFinite(v) && v >= 1 && v <= 3 ? v : 1.5;
+    })(),
     panelMinimized: Boolean(GM_getValue('panelMinimized', false)),
     panelLeft: Number(GM_getValue('panelLeft', NaN)),
     panelTop: Number(GM_getValue('panelTop', NaN)),
@@ -94,7 +108,7 @@
     }
     (console[level] || console.log).call(console, line);
   };
-  log('info', '脚本已加载', { version: '1.4.41', roomId: state.roomId });
+  log('info', '脚本已加载', { version: '1.4.50', roomId: state.roomId });
 
   function getRoomId() {
     const m = location.pathname.match(/^\/(?:blanc\/)?(\d+)(?:\/|$)/);
@@ -274,14 +288,183 @@
         layer.setAttribute('aria-hidden', 'true');
         box.appendChild(layer);
       }
-      layer.style.backgroundImage = state.coverUrl ? `url("${state.coverUrl.replace(/"/g, '\\"')}")` : 'none';
-      layer.style.display = state.coverUrl ? 'block' : 'none';
+      // hideCover 时强制纯黑；否则用封面。始终显示 layer 以遮挡原生末帧/ canvas
+      const showImg = !state.hideCover && state.coverUrl;
+      layer.style.backgroundImage = showImg ? `url("${state.coverUrl.replace(/"/g, '\\"')}")` : 'none';
+      layer.style.display = 'block';
     } else {
       layer?.remove();
     }
     suppressNativeErrorArtwork();
     ensureAudioToolbar();
     updateAudioToolbar();
+  }
+
+  function getChatAside() {
+    return document.querySelector('#aside-area-vm')
+      || document.querySelector('.player-and-aside-area .aside-area')
+      || document.querySelector('.aside-area')
+      || document.querySelector('#aside-area');
+  }
+  const CHAT_ASIDE_STYLE_KEYS = [
+    'position', 'top', 'right', 'bottom', 'left', 'width', 'height',
+    'max-width', 'max-height', 'min-width', 'z-index', 'margin', 'border',
+    'background', 'box-shadow', 'display', 'flex-direction', 'overflow',
+  ];
+  function clearChatAsideInline(aside) {
+    if (!aside) return;
+    for (const k of CHAT_ASIDE_STYLE_KEYS) {
+      try { aside.style.removeProperty(k); } catch {}
+    }
+  }
+  function clearChatChildStyles() {
+    document.querySelectorAll('[data-blao-chat-styled]').forEach(el => {
+      el.removeAttribute('data-blao-chat-styled');
+      ['flex', 'flex-shrink', 'flex-grow', 'min-height', 'overflow', 'display', 'height',
+        'max-height', 'position', 'z-index', 'width', 'align-self'].forEach(k => {
+        try { el.style.removeProperty(k); } catch {}
+      });
+    });
+  }
+  /**
+   * 回到接近第一版的全屏覆盖：
+   * - level 100 时 aside 铺满视口（top/left/right/bottom = 0），不留突兀顶栏空隙
+   * - 「房间观众 / 大航海」本就在 aside 内部，会一起显示
+   * - 输入区 flex 贴底，历史区可滚
+   */
+  function applyChatEnlarge() {
+    const root = document.documentElement;
+    const level = Math.max(0, Math.min(100, Number(state.chatEnlargeLevel) || 0));
+    state.chatEnlargeLevel = level;
+    root.style.setProperty('--blao-chat-scale', String(state.chatFontScale));
+    root.style.setProperty('--blao-chat-level', String(level));
+    root.classList.toggle('blao-chat-enlarged', level > 0);
+
+    const aside = getChatAside();
+    if (!aside) return;
+
+    if (level <= 0) {
+      clearChatAsideInline(aside);
+      clearChatChildStyles();
+      return;
+    }
+
+    const t = level / 100;
+    const baseW = 320;
+    const widthPx = Math.round(baseW + t * (window.innerWidth - baseW));
+    const full = level >= 100;
+
+    // 第一版思路：直接铺满，不做顶栏裁切
+    aside.style.setProperty('position', 'fixed', 'important');
+    aside.style.setProperty('top', '0', 'important');
+    aside.style.setProperty('right', '0', 'important');
+    aside.style.setProperty('bottom', '0', 'important');
+    aside.style.setProperty('left', full ? '0' : 'auto', 'important');
+    aside.style.setProperty('width', full ? '100vw' : `${widthPx}px`, 'important');
+    aside.style.setProperty('height', '100vh', 'important');
+    aside.style.setProperty('max-width', 'none', 'important');
+    aside.style.setProperty('max-height', 'none', 'important');
+    aside.style.setProperty('z-index', '2147483000', 'important');
+    aside.style.setProperty('margin', '0', 'important');
+    aside.style.setProperty('display', 'flex', 'important');
+    aside.style.setProperty('flex-direction', 'column', 'important');
+    aside.style.setProperty('overflow', 'hidden', 'important');
+    aside.style.setProperty('background', 'rgba(16,16,20,.97)', 'important');
+    aside.style.setProperty('box-shadow', 'none', 'important');
+    aside.style.setProperty('border', 'none', 'important');
+
+    // 内部：排行/观众 tab + 历史 + 输入，纵向铺满
+    const rank = aside.querySelector('.rank-list-section, #rank-list-vm, .rank-list');
+    if (rank) {
+      rank.setAttribute('data-blao-chat-styled', '1');
+      rank.style.setProperty('flex', '0 0 auto', 'important');
+    }
+
+    const hist = aside.querySelector('.chat-history-panel')
+      || aside.querySelector('#chat-history-list')?.parentElement;
+    if (hist) {
+      hist.setAttribute('data-blao-chat-styled', '1');
+      hist.style.setProperty('flex', '1 1 auto', 'important');
+      hist.style.setProperty('min-height', '0', 'important');
+      hist.style.setProperty('overflow', 'auto', 'important');
+      hist.style.setProperty('height', 'auto', 'important');
+      hist.style.setProperty('max-height', 'none', 'important');
+    }
+    const list = aside.querySelector('#chat-history-list, .chat-history-list');
+    if (list) {
+      list.setAttribute('data-blao-chat-styled', '1');
+      list.style.setProperty('max-height', 'none', 'important');
+      list.style.setProperty('height', '100%', 'important');
+      list.style.setProperty('overflow', 'auto', 'important');
+    }
+
+    // 输入区实测结构：
+    // #chat-control-panel-vm > #control-panel-ctnr-box(原宽~300px) > .chat-main-row(flex row)
+    //   > .chat-input-ctnr (偏好/表情/输入) + .icon-right-part (屏蔽/SC/点赞)
+    const panelVm = aside.querySelector('#chat-control-panel-vm') || aside.querySelector('.chat-control-panel');
+    const box = aside.querySelector('#control-panel-ctnr-box') || aside.querySelector('.control-panel-ctnr');
+    const mainRow = aside.querySelector('.chat-main-row');
+    const inputCtnr = aside.querySelector('.chat-input-ctnr');
+    const iconRight = aside.querySelector('.icon-right-part');
+
+    for (const el of [panelVm, box].filter(Boolean)) {
+      el.setAttribute('data-blao-chat-styled', '1');
+      el.style.setProperty('flex', '0 0 auto', 'important');
+      el.style.setProperty('width', '100%', 'important');
+      el.style.setProperty('max-width', 'none', 'important');
+      el.style.setProperty('align-self', 'stretch', 'important');
+      el.style.setProperty('box-sizing', 'border-box', 'important');
+      el.style.setProperty('overflow', 'visible', 'important');
+      el.style.setProperty('position', 'relative', 'important');
+      el.style.setProperty('z-index', '6', 'important');
+      el.style.setProperty('min-height', '56px', 'important');
+    }
+    if (box) box.style.setProperty('display', 'block', 'important');
+
+    if (mainRow) {
+      mainRow.setAttribute('data-blao-chat-styled', '1');
+      mainRow.style.setProperty('display', 'flex', 'important');
+      mainRow.style.setProperty('flex-direction', 'row', 'important');
+      mainRow.style.setProperty('align-items', 'center', 'important');
+      mainRow.style.setProperty('width', '100%', 'important');
+      mainRow.style.setProperty('max-width', 'none', 'important');
+      mainRow.style.setProperty('box-sizing', 'border-box', 'important');
+      mainRow.style.setProperty('overflow', 'visible', 'important');
+      mainRow.style.setProperty('gap', '8px', 'important');
+    }
+    if (inputCtnr) {
+      inputCtnr.setAttribute('data-blao-chat-styled', '1');
+      inputCtnr.style.setProperty('flex', '1 1 auto', 'important');
+      inputCtnr.style.setProperty('min-width', '0', 'important');
+      inputCtnr.style.setProperty('max-width', 'none', 'important');
+      inputCtnr.style.setProperty('display', 'flex', 'important');
+      inputCtnr.style.setProperty('align-items', 'center', 'important');
+      inputCtnr.style.setProperty('overflow', 'visible', 'important');
+    }
+    if (iconRight) {
+      iconRight.setAttribute('data-blao-chat-styled', '1');
+      iconRight.style.setProperty('display', 'flex', 'important');
+      iconRight.style.setProperty('flex', '0 0 auto', 'important');
+      iconRight.style.setProperty('flex-direction', 'row', 'important');
+      iconRight.style.setProperty('align-items', 'center', 'important');
+      iconRight.style.setProperty('visibility', 'visible', 'important');
+      iconRight.style.setProperty('opacity', '1', 'important');
+      iconRight.style.setProperty('width', 'auto', 'important');
+      iconRight.style.setProperty('min-width', '48px', 'important');
+      iconRight.style.setProperty('min-height', '28px', 'important');
+      iconRight.style.setProperty('overflow', 'visible', 'important');
+      iconRight.style.setProperty('position', 'relative', 'important');
+      iconRight.style.setProperty('flex-shrink', '0', 'important');
+    }
+    aside.querySelectorAll(
+      '.emoticons-panel, .danmaku-preference-btn, .block-danmaku-btn, .like-btn, .icon-right-part > *'
+    ).forEach(n => {
+      try {
+        n.style.setProperty('visibility', 'visible', 'important');
+        n.style.setProperty('opacity', '1', 'important');
+        n.style.setProperty('flex-shrink', '0', 'important');
+      } catch {}
+    });
   }
   function suppressNativeErrorArtwork() {
     if (!state.enabled && !state.connecting) return;
@@ -396,8 +579,45 @@
     }
   }
   function enterWebFullscreen(player = state.livePlayer || getLivePlayer()) {
-    if (!player?.setFullscreenStatus) return false;
-    try { player.setFullscreenStatus(1); return true; } catch { return false; }
+    if (!state.autoFullscreen) return false;
+    let ok = false;
+    try {
+      if (player?.setFullscreenStatus) {
+        player.setFullscreenStatus(1);
+        ok = true;
+      }
+    } catch {}
+    // 兜底：部分环境下内部 API 不生效，尝试点击网页全屏按钮或容器
+    try {
+      const candidates = [
+        document.querySelector('#live-player [aria-label="网页全屏"]'),
+        document.querySelector('[aria-label="网页全屏"]'),
+        document.querySelector('.web-fullscreen-icon, .web-fullscreen-btn, [class*="web-full"], [class*="fullscreen-web"]'),
+        document.querySelector('#businessContainerElement'),
+      ].filter(Boolean);
+      for (const el of candidates) {
+        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+        // 直播间有时需要双击容器
+        if (el.id === 'businessContainerElement' || /business|container/i.test(el.id || el.className || '')) {
+          el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, view: window }));
+        }
+        ok = true;
+        break;
+      }
+    } catch {}
+    return ok;
+  }
+  /** 多次尝试进入网页全屏，解决“有时不生效、刷新才好”的问题 */
+  function scheduleWebFullscreen(player, gen) {
+    if (!state.autoFullscreen) return;
+    const tryOnce = () => {
+      if (gen !== state.generation || (!state.enabled && !state.connecting)) return;
+      enterWebFullscreen(player || state.livePlayer || getLivePlayer());
+    };
+    tryOnce();
+    for (const ms of [250, 700, 1600, 3200, 5500]) {
+      setTimeout(tryOnce, ms);
+    }
   }
 
   // ---- 播放器内音频条 ----
@@ -790,27 +1010,32 @@
         state.livePlayer = livePlayer;
         syncVolumeFromNative();
         stopNativePlayer(); // 尽早停视频流
-        // 全屏状态会让部分播放器自行恢复播放，放在停流之后设置
-        enterWebFullscreen(livePlayer);
+        // 全屏放在停流后，并用多次重试提高成功率
+        scheduleWebFullscreen(livePlayer, gen);
         url = await getAudioOnlyUrl(state.roomId);
         if (gen !== state.generation || !state.connecting) return;
       } else {
         [url, livePlayer] = await Promise.all([getAudioOnlyUrl(state.roomId), waitForLivePlayer()]);
         if (gen !== state.generation) return;
         state.livePlayer = livePlayer;
-        enterWebFullscreen(livePlayer);
+        scheduleWebFullscreen(livePlayer, gen);
         syncVolumeFromNative();
       }
       setStatus('正在缓冲纯音频…', 'warning');
       const media = createAudioPipeline(url, gen);
       await waitForAudioBuffer(media);
       if (gen !== state.generation) return;
-      if (!state.nativeStopped) { enterWebFullscreen(livePlayer); stopNativePlayer(); }
+      if (!state.nativeStopped) {
+        scheduleWebFullscreen(livePlayer, gen);
+        stopNativePlayer();
+      }
       state.enabled = true;
       state.connecting = false;
       applyCover();
       updateAudioToolbar();
       await playAudioMedia();
+      // 播放成功后再补一次全屏，部分环境需等管道就绪
+      scheduleWebFullscreen(livePlayer, gen);
       startWatchdog();
       scheduleNativeGuard(gen);
       scheduleRefresh(gen);
@@ -997,11 +1222,27 @@
   minimizeBtn.textContent = '−';
   minimizeBtn.title = '最小化';
   panelHeader.append(panelTitle, minimizeBtn);
-  const minimizedWidget = document.createElement('button');
+  const minimizedWidget = document.createElement('div');
   minimizedWidget.id = 'blao-minimized-widget';
-  minimizedWidget.type = 'button';
-  minimizedWidget.textContent = '🎧 纯音频';
-  minimizedWidget.title = '单击恢复；拖动可移动';
+  minimizedWidget.title = '拖动移动；点击标题展开完整面板';
+  const minTitle = document.createElement('div');
+  minTitle.id = 'blao-min-title';
+  minTitle.textContent = '🎧';
+  minTitle.title = '点击展开完整面板';
+  const minBtns = document.createElement('div');
+  minBtns.id = 'blao-min-btns';
+  minBtns.className = 'blao-min-btns';
+  const minAudioBtn = document.createElement('button');
+  minAudioBtn.type = 'button';
+  minAudioBtn.textContent = '纯音频';
+  minAudioBtn.title = '开关纯音频模式';
+  const minShotBtn = document.createElement('button');
+  minShotBtn.type = 'button';
+  minShotBtn.textContent = '截图';
+  minShotBtn.title = '截取当前帧';
+  minBtns.append(minAudioBtn, minShotBtn);
+  minimizedWidget.append(minTitle, minBtns);
+
   const button = document.createElement('button');
   button.id = 'blao-button';
   const status = document.createElement('div');
@@ -1018,6 +1259,62 @@
     autoStartBtn.textContent = `默认启动纯音频：${state.autoStartAudioOnly ? '已开启' : '已关闭'}`;
   };
   updateAutoStartBtn();
+  const autoFsBtn = document.createElement('button');
+  autoFsBtn.id = 'blao-auto-fs-button';
+  autoFsBtn.type = 'button';
+  const updateAutoFsBtn = () => {
+    autoFsBtn.textContent = `自动网页全屏：${state.autoFullscreen ? '已开启' : '已关闭'}`;
+  };
+  updateAutoFsBtn();
+  const hideCoverBtn = document.createElement('button');
+  hideCoverBtn.id = 'blao-hide-cover-button';
+  hideCoverBtn.type = 'button';
+  const updateHideCoverBtn = () => {
+    hideCoverBtn.textContent = `不显示封面图：${state.hideCover ? '已开启（纯黑）' : '已关闭'}`;
+  };
+  updateHideCoverBtn();
+
+  const chatEnlargeBtn = document.createElement('button');
+  chatEnlargeBtn.id = 'blao-chat-enlarge-button';
+  chatEnlargeBtn.type = 'button';
+  const updateChatEnlargeBtn = () => {
+    const lv = state.chatEnlargeLevel;
+    chatEnlargeBtn.textContent = lv <= 0 ? '放大 Chat：原位 (0)' : lv >= 100 ? '放大 Chat：全屏 (100)' : `放大 Chat：${lv}`;
+  };
+  updateChatEnlargeBtn();
+
+  const chatLevelRow = document.createElement('div');
+  chatLevelRow.id = 'blao-chat-level-row';
+  const chatLevelLabel = document.createElement('span');
+  chatLevelLabel.textContent = '放大位置';
+  chatLevelLabel.title = '0=原位，100=覆盖全屏（保留顶栏观众数）';
+  const chatLevelInput = document.createElement('input');
+  chatLevelInput.type = 'range';
+  chatLevelInput.min = '0';
+  chatLevelInput.max = '100';
+  chatLevelInput.step = '5';
+  chatLevelInput.value = String(state.chatEnlargeLevel);
+  chatLevelInput.style.cssText = 'flex:1;min-width:60px;accent-color:#00aeec;';
+  const chatLevelVal = document.createElement('span');
+  chatLevelVal.textContent = String(state.chatEnlargeLevel);
+  chatLevelVal.style.cssText = 'min-width:28px;text-align:right;font-variant-numeric:tabular-nums;';
+  chatLevelRow.append(chatLevelLabel, chatLevelInput, chatLevelVal);
+
+  const chatFontRow = document.createElement('div');
+  chatFontRow.id = 'blao-chat-font-row';
+  const chatFontLabel = document.createElement('span');
+  chatFontLabel.textContent = 'Chat字号';
+  const chatFontInput = document.createElement('input');
+  chatFontInput.type = 'range';
+  chatFontInput.min = '100';
+  chatFontInput.max = '280';
+  chatFontInput.step = '10';
+  chatFontInput.value = String(Math.round(state.chatFontScale * 100));
+  chatFontInput.style.cssText = 'flex:1;min-width:60px;accent-color:#00aeec;';
+  const chatFontVal = document.createElement('span');
+  chatFontVal.textContent = `${Math.round(state.chatFontScale * 100)}%`;
+  chatFontVal.style.cssText = 'min-width:36px;text-align:right;font-variant-numeric:tabular-nums;';
+  chatFontRow.append(chatFontLabel, chatFontInput, chatFontVal);
 
   const settings = document.createElement('details');
   settings.id = 'blao-settings';
@@ -1081,12 +1378,116 @@
 #blao-panel-title{min-width:0;overflow:hidden;font-weight:650;text-overflow:ellipsis;white-space:nowrap}
 #blao-panel-minimize{flex:0 0 28px;width:28px;height:24px;padding:0;border:1px solid rgba(255,255,255,.22);border-radius:6px;background:rgba(255,255,255,.1);color:#fff;cursor:pointer;font:18px/1 system-ui}
 #blao-anchor[data-minimized="1"] #blao-panel{display:none!important}
-#blao-minimized-widget{display:none;box-sizing:border-box;align-items:center;justify-content:center;padding:9px 12px;border:1px solid rgba(255,255,255,.18);border-radius:999px;background:rgba(24,24,28,.96);box-shadow:0 6px 22px rgba(0,0,0,.38);color:#fff;font:650 13px/1.2 system-ui;white-space:nowrap;cursor:grab;user-select:none;touch-action:none}
-#blao-minimized-widget:hover{filter:brightness(1.12)}
+#blao-minimized-widget{display:none;box-sizing:border-box;flex-direction:row;align-items:center;justify-content:center;gap:4px;width:auto;min-width:118px;height:34px;padding:3px 5px;border:1px solid rgba(255,255,255,.18);border-radius:8px;background:rgba(24,24,28,.96);box-shadow:0 4px 16px rgba(0,0,0,.38);color:#fff;font:650 12px/1 system-ui;cursor:grab;user-select:none;touch-action:none}
+#blao-minimized-widget:hover{filter:brightness(1.08)}
 #blao-anchor[data-minimized="1"] #blao-minimized-widget{display:flex}
+#blao-min-title{flex:0 0 auto;display:flex;align-items:center;justify-content:center;width:22px;height:26px;text-align:center;font-weight:650;font-size:13px;cursor:pointer;border-radius:5px;padding:0}
+#blao-min-title:hover{background:rgba(255,255,255,.1)}
+#blao-min-btns{display:flex;gap:4px;flex:1 1 auto;min-width:0}
+#blao-min-btns button{flex:1 1 0;min-width:0;height:26px;padding:0 6px;border:1px solid rgba(255,255,255,.2);border-radius:5px;background:rgba(255,255,255,.12);color:#fff;font:650 12px/1 system-ui;cursor:pointer;white-space:nowrap}
+#blao-min-btns button:hover{background:rgba(255,255,255,.22)}
+#blao-min-btns button:disabled{opacity:.55;cursor:wait}
 #blao-button{width:100%;border:0;border-radius:7px;padding:8px 10px;cursor:pointer;background:#00aeec;color:#fff;font:inherit;font-weight:650}
-#blao-button:hover,#blao-screenshot-button:hover,#blao-auto-start-button:hover{filter:brightness(1.06)}
-#blao-screenshot-button,#blao-auto-start-button{width:100%;margin-top:7px;border:1px solid rgba(255,255,255,.2);border-radius:7px;padding:7px 10px;cursor:pointer;background:rgba(255,255,255,.1);color:#fff;font:inherit}
+#blao-button:hover,#blao-screenshot-button:hover,#blao-auto-start-button:hover,#blao-auto-fs-button:hover,#blao-hide-cover-button:hover,#blao-chat-enlarge-button:hover{filter:brightness(1.06)}
+#blao-screenshot-button,#blao-auto-start-button,#blao-auto-fs-button,#blao-hide-cover-button,#blao-chat-enlarge-button{width:100%;margin-top:7px;border:1px solid rgba(255,255,255,.2);border-radius:7px;padding:7px 10px;cursor:pointer;background:rgba(255,255,255,.1);color:#fff;font:inherit}
+#blao-chat-font-row,#blao-chat-level-row{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;color:#ddd}
+/* 第一版风格：aside 全屏由 JS 控制；内部历史区吃剩余高度，输入贴底 */
+html.blao-chat-enlarged #aside-area-vm,
+html.blao-chat-enlarged .aside-area{
+  box-sizing:border-box!important;
+}
+html.blao-chat-enlarged .chat-history-panel{
+  flex:1 1 auto!important;
+  min-height:0!important;
+  max-height:none!important;
+  height:auto!important;
+  overflow:auto!important;
+}
+html.blao-chat-enlarged #chat-history-list,
+html.blao-chat-enlarged .chat-history-list{
+  max-height:none!important;
+  height:auto!important;
+  overflow:auto!important;
+}
+/* 消息字号统一放大，粉丝牌不额外 scale */
+html.blao-chat-enlarged .chat-item,
+html.blao-chat-enlarged .danmaku-item{
+  font-size:calc(14px * var(--blao-chat-scale, 1.5))!important;
+  line-height:1.5!important;
+}
+html.blao-chat-enlarged .chat-item .danmaku-content,
+html.blao-chat-enlarged .chat-item .content,
+html.blao-chat-enlarged .chat-item .msg,
+html.blao-chat-enlarged .danmaku-content,
+html.blao-chat-enlarged .chat-item span,
+html.blao-chat-enlarged .chat-item a{
+  font-size:inherit!important;
+  line-height:inherit!important;
+}
+html.blao-chat-enlarged .chat-item .user-name,
+html.blao-chat-enlarged .chat-item .username,
+html.blao-chat-enlarged .chat-item .uname{
+  font-size:calc(13px * var(--blao-chat-scale, 1.5))!important;
+}
+html.blao-chat-enlarged .fans-medal-item,
+html.blao-chat-enlarged .fans-medal-item-ctnr,
+html.blao-chat-enlarged .medal-section,
+html.blao-chat-enlarged .title-label,
+html.blao-chat-enlarged .user-level-icon,
+html.blao-chat-enlarged .guard-icon{
+  transform:none!important;
+  vertical-align:middle!important;
+}
+html.blao-chat-enlarged .fans-medal-item,
+html.blao-chat-enlarged .fans-medal-item *{
+  font-size:12px!important;
+  line-height:1.2!important;
+}
+html.blao-chat-enlarged #chat-control-panel-vm,
+html.blao-chat-enlarged #control-panel-ctnr-box{
+  width:100%!important;
+  max-width:none!important;
+  box-sizing:border-box!important;
+  overflow:visible!important;
+  flex:0 0 auto!important;
+}
+html.blao-chat-enlarged .chat-main-row{
+  display:flex!important;
+  flex-direction:row!important;
+  align-items:center!important;
+  width:100%!important;
+  max-width:none!important;
+  overflow:visible!important;
+  gap:8px!important;
+}
+html.blao-chat-enlarged .chat-input-ctnr{
+  flex:1 1 auto!important;
+  min-width:0!important;
+  max-width:none!important;
+  display:flex!important;
+  align-items:center!important;
+  overflow:visible!important;
+}
+html.blao-chat-enlarged .icon-right-part{
+  display:flex!important;
+  flex:0 0 auto!important;
+  flex-direction:row!important;
+  align-items:center!important;
+  visibility:visible!important;
+  opacity:1!important;
+  min-width:48px!important;
+  overflow:visible!important;
+  position:relative!important;
+}
+html.blao-chat-enlarged .emoticons-panel,
+html.blao-chat-enlarged .danmaku-preference-btn,
+html.blao-chat-enlarged .block-danmaku-btn,
+html.blao-chat-enlarged .like-btn,
+html.blao-chat-enlarged .icon-right-part>*{
+  visibility:visible!important;
+  opacity:1!important;
+  flex-shrink:0!important;
+}
 #blao-screenshot-button:disabled,#blao-button:disabled{cursor:wait;opacity:.7}
 #blao-status{margin-top:7px;color:#aaa;font-size:12px;word-break:break-word}
 #blao-status[data-kind="success"]{color:#7ee787}
@@ -1099,9 +1500,12 @@
 .blao-setting-row input{box-sizing:border-box;width:54px;border:1px solid rgba(255,255,255,.22);border-radius:4px;padding:3px;background:rgba(0,0,0,.35);color:#fff;font:inherit}
 #blao-traffic{margin-top:5px;color:#9bdcff;font-size:12px;font-variant-numeric:tabular-nums}
 #live-player.blao-active{position:relative!important;background-color:#000!important;isolation:isolate!important}
-#blao-cover-layer{position:absolute!important;inset:0!important;z-index:2!important;pointer-events:none!important;background-color:#111!important;background-position:center!important;background-repeat:no-repeat!important;background-size:contain!important}
-#live-player.blao-active [class*="danmaku"],#live-player.blao-active [class*="danmu"],#live-player.blao-active canvas{z-index:4!important}
-#live-player.blao-active>video,#live-player.blao-active video{visibility:hidden!important}
+#blao-cover-layer{position:absolute!important;inset:0!important;z-index:3!important;pointer-events:none!important;background-color:#000!important;background-position:center!important;background-repeat:no-repeat!important;background-size:contain!important}
+/* 仅抬高弹幕层；视频/渲染 canvas 不抬高，避免末帧盖住封面 */
+#live-player.blao-active [class*="danmaku"],#live-player.blao-active [class*="danmu"],#live-player.blao-active [class*="Danmaku"]{z-index:5!important}
+/* 强制隐藏原生 video 与非弹幕 canvas，解决多次开关后最后一帧覆盖封面 */
+#live-player.blao-active>video,#live-player.blao-active video{visibility:hidden!important;opacity:0!important;pointer-events:none!important}
+#live-player.blao-active canvas:not([class*="danmaku"]):not([class*="danmu"]):not([class*="Danmaku"]){visibility:hidden!important;opacity:0!important;pointer-events:none!important}
 #live-player.blao-active .web-player-video-cover-img-wrap{display:none!important}
 #live-player.blao-active img[src*="error"]{display:none!important}
 #blao-audio-toolbar{position:absolute!important;z-index:2147483000!important;left:0!important;right:0!important;bottom:0!important;display:flex!important;align-items:center!important;gap:10px!important;box-sizing:border-box!important;min-height:48px!important;padding:8px 14px!important;color:#fff!important;background:linear-gradient(transparent,rgba(0,0,0,.88))!important;pointer-events:auto!important;font:13px/1.2 Arial,sans-serif!important}
@@ -1142,7 +1546,8 @@
   }
   function minimizePanel() {
     const r = panel.getBoundingClientRect();
-    state.panelLeft = Math.max(8, r.right - 108);
+    // 最小化后宽度约 130px，贴着原面板右上角
+    state.panelLeft = Math.max(8, r.right - 130);
     state.panelTop = r.top;
     state.panelMinimized = true;
     updatePanelWindowState(true);
@@ -1154,7 +1559,7 @@
   }
   function beginDrag(e) {
     if (e.isPrimary === false || (e.pointerType === 'mouse' && e.button !== 0)) return;
-    if (e.currentTarget === panelHeader && e.target.closest('button')) return;
+    if (e.target.closest('button')) return; // 面板或小浮窗内的按钮不启动拖动
     if (state.panelDrag) return;
     const startRect = state.panelMinimized
       ? minimizedWidget.getBoundingClientRect()
@@ -1190,20 +1595,38 @@
     document.removeEventListener('pointermove', moveDrag, true);
     document.removeEventListener('pointerup', endDrag, true);
     document.removeEventListener('pointercancel', endDrag, true);
+    try {
+      const capEl = d.fromMinimized ? minimizedWidget : panelHeader;
+      if (capEl?.hasPointerCapture?.(e.pointerId)) capEl.releasePointerCapture(e.pointerId);
+    } catch {}
     if (d.moved) {
       savePanelState();
-      if (d.fromMinimized) state.ignoreMinimizedClick = true;
+    } else if (d.fromMinimized) {
+      // 未拖动的点击（标题/空白）：展开完整面板，不依赖 click 事件
+      restorePanel();
     }
-    if (state.ignoreMinimizedClick) setTimeout(() => { state.ignoreMinimizedClick = false; }, 0);
   }
   minimizeBtn.addEventListener('click', minimizePanel);
   panelHeader.addEventListener('pointerdown', beginDrag);
   minimizedWidget.addEventListener('pointerdown', beginDrag);
-  minimizedWidget.addEventListener('click', e => {
-    if (state.ignoreMinimizedClick) { e.preventDefault(); e.stopPropagation(); state.ignoreMinimizedClick = false; return; }
-    restorePanel();
+  // 点击标题或空白区域（未拖动）由 endDrag 里 restorePanel 展开；按钮已在 beginDrag 排除
+  minAudioBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    toggleAudioOnly().catch(err => setStatus(`操作失败：${err?.message || err}`, 'error'));
   });
-  window.addEventListener('resize', () => updatePanelWindowState(true));
+  minShotBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    let tab = null;
+    try { tab = window.open('about:blank', '_blank'); } catch {}
+    captureCurrentFrame(tab).catch(err => {
+      try { if (tab && !tab.closed && tab.location.href === 'about:blank') tab.close(); } catch {}
+      setStatus(`截图失败：${err?.message || err}`, 'error');
+    });
+  });
+  window.addEventListener('resize', () => {
+    updatePanelWindowState(true);
+    if (state.chatEnlargeLevel > 0) applyChatEnlarge();
+  });
 
   function setStatus(text, kind = '') {
     status.textContent = text;
@@ -1211,12 +1634,12 @@
   }
 
   // menus
-  let menuAudioId = null, menuBtnId = null, menuAutoId = null, menuSig = '';
+  let menuAudioId = null, menuBtnId = null, menuAutoId = null, menuFsId = null, menuCoverId = null, menuSig = '';
   function unregisterMenus() {
-    for (const id of [menuAudioId, menuBtnId, menuAutoId]) {
+    for (const id of [menuAudioId, menuBtnId, menuAutoId, menuFsId, menuCoverId]) {
       if (id != null) try { GM_unregisterMenuCommand(id); } catch {}
     }
-    menuAudioId = menuBtnId = menuAutoId = null;
+    menuAudioId = menuBtnId = menuAutoId = menuFsId = menuCoverId = null;
   }
   let lastToggleAt = 0;
   async function toggleAudioOnly() {
@@ -1236,7 +1659,7 @@
   }
   function refreshMenus(force = false) {
     const on = state.enabled || state.connecting || state.waitingGesture;
-    const sig = `${on}|${state.buttonVisible}|${state.autoStartAudioOnly}`;
+    const sig = `${on}|${state.buttonVisible}|${state.autoStartAudioOnly}|${state.autoFullscreen}|${state.hideCover}`;
     if (!force && sig === menuSig) return;
     unregisterMenus();
     menuAudioId = GM_registerMenuCommand(on ? '关闭纯音频' : '开启纯音频', () => toggleAudioOnly().catch(console.error));
@@ -1246,8 +1669,30 @@
       () => {
         state.autoStartAudioOnly = !state.autoStartAudioOnly;
         GM_setValue('autoStartAudioOnly', state.autoStartAudioOnly);
+        updateAutoStartBtn();
         refreshMenus(true);
         setStatus(state.autoStartAudioOnly ? '已开启默认纯音频' : '已关闭默认纯音频', 'success');
+      }
+    );
+    menuFsId = GM_registerMenuCommand(
+      state.autoFullscreen ? '自动网页全屏：已开启（点击关闭）' : '自动网页全屏：已关闭（点击开启）',
+      () => {
+        state.autoFullscreen = !state.autoFullscreen;
+        GM_setValue('autoFullscreen', state.autoFullscreen);
+        updateAutoFsBtn();
+        refreshMenus(true);
+        setStatus(state.autoFullscreen ? '已开启自动网页全屏' : '已关闭自动网页全屏', 'success');
+      }
+    );
+    menuCoverId = GM_registerMenuCommand(
+      state.hideCover ? '不显示封面图：已开启（点击关闭）' : '不显示封面图：已关闭（点击开启）',
+      () => {
+        state.hideCover = !state.hideCover;
+        GM_setValue('hideCover', state.hideCover);
+        updateHideCoverBtn();
+        applyCover();
+        refreshMenus(true);
+        setStatus(state.hideCover ? '已开启纯黑背景' : '已关闭，显示封面图', 'success');
       }
     );
     menuSig = sig;
@@ -1256,11 +1701,16 @@
     if (state.connecting) {
       button.textContent = '正在连接…';
       button.disabled = true;
+      minAudioBtn.textContent = '…';
+      minAudioBtn.disabled = true;
       refreshMenus();
       return;
     }
     button.disabled = false;
+    minAudioBtn.disabled = false;
     button.textContent = state.waitingGesture ? '播放音频' : state.enabled ? '恢复视频' : '开启纯音频';
+    minAudioBtn.textContent = state.enabled || state.waitingGesture ? '关闭' : '开启';
+    minShotBtn.disabled = state.screenshotBusy;
     refreshMenus();
   }
   button.addEventListener('click', () => {
@@ -1342,6 +1792,7 @@
     if (state.screenshotBusy) { try { tab?.close(); } catch {} return; }
     state.screenshotBusy = true;
     screenshotBtn.disabled = true;
+    minShotBtn.disabled = true;
     let frame = null, obs = null;
     try {
       if (state.connecting) throw new Error('纯音频正在连接，请稍后再截图');
@@ -1414,6 +1865,7 @@
       try { frame?.remove(); } catch {}
       state.screenshotBusy = false;
       screenshotBtn.disabled = false;
+      minShotBtn.disabled = false;
     }
   }
   screenshotBtn.addEventListener('click', () => {
@@ -1431,8 +1883,54 @@
     refreshMenus(true);
     setStatus(state.autoStartAudioOnly ? '已开启默认启动纯音频' : '已关闭默认启动纯音频', 'success');
   });
+  autoFsBtn.addEventListener('click', () => {
+    state.autoFullscreen = !state.autoFullscreen;
+    GM_setValue('autoFullscreen', state.autoFullscreen);
+    updateAutoFsBtn();
+    refreshMenus(true);
+    setStatus(state.autoFullscreen ? '已开启自动网页全屏' : '已关闭自动网页全屏', 'success');
+  });
+  hideCoverBtn.addEventListener('click', () => {
+    state.hideCover = !state.hideCover;
+    GM_setValue('hideCover', state.hideCover);
+    updateHideCoverBtn();
+    applyCover();
+    setStatus(state.hideCover ? '已开启：纯音频时显示纯黑（不显示封面）' : '已关闭：纯音频时显示封面图', 'success');
+  });
+  chatEnlargeBtn.addEventListener('click', () => {
+    // 快捷切换：0 ↔ 100
+    state.chatEnlargeLevel = state.chatEnlargeLevel > 0 ? 0 : 100;
+    chatLevelInput.value = String(state.chatEnlargeLevel);
+    chatLevelVal.textContent = String(state.chatEnlargeLevel);
+    GM_setValue('chatEnlargeLevel', state.chatEnlargeLevel);
+    updateChatEnlargeBtn();
+    applyChatEnlarge();
+    setStatus(
+      state.chatEnlargeLevel <= 0 ? 'Chat 已恢复原位'
+        : state.chatEnlargeLevel >= 100 ? 'Chat 已全屏覆盖（保留顶栏）'
+        : `Chat 放大位置 ${state.chatEnlargeLevel}`,
+      'success'
+    );
+  });
+  chatLevelInput.addEventListener('input', () => {
+    const lv = Math.max(0, Math.min(100, Math.round(Number(chatLevelInput.value) || 0)));
+    chatLevelInput.value = String(lv);
+    state.chatEnlargeLevel = lv;
+    chatLevelVal.textContent = String(lv);
+    GM_setValue('chatEnlargeLevel', lv);
+    updateChatEnlargeBtn();
+    applyChatEnlarge();
+  });
+  chatFontInput.addEventListener('input', () => {
+    const pct = Math.max(100, Math.min(280, Math.round(Number(chatFontInput.value) || 150)));
+    chatFontInput.value = String(pct);
+    state.chatFontScale = pct / 100;
+    chatFontVal.textContent = `${pct}%`;
+    GM_setValue('chatFontScale', state.chatFontScale);
+    applyChatEnlarge();
+  });
 
-  panel.append(panelHeader, button, screenshotBtn, autoStartBtn, status, traffic, settings);
+  panel.append(panelHeader, button, screenshotBtn, autoStartBtn, autoFsBtn, hideCoverBtn, chatEnlargeBtn, chatLevelRow, chatFontRow, status, traffic, settings);
   anchor.append(panel, minimizedWidget);
 
   function mountUi() {
@@ -1443,6 +1941,7 @@
     }
     syncPageButtonVisibility();
     applyCover();
+    applyChatEnlarge();
     updateButton();
     if (!state.enabled && !state.connecting && !state.waitingGesture && !status.textContent) {
       setStatus(`房间 ${state.roomId} · 视频模式`);
@@ -1450,7 +1949,14 @@
   }
 
   mountUi();
-  waitForLivePlayer().then(p => enterWebFullscreen(p)).catch(() => {});
+  if (state.autoFullscreen) {
+    waitForLivePlayer().then(p => {
+      enterWebFullscreen(p);
+      // 页面刚加载时 API 常未就绪，稍后多试几次
+      setTimeout(() => enterWebFullscreen(p), 800);
+      setTimeout(() => enterWebFullscreen(p), 2000);
+    }).catch(() => {});
+  }
   refreshMenus(true);
   ensureFlvjs().then(() => log('info', 'flv.js 预加载完成')).catch(e => log('warn', 'flv.js 预加载未成功', { message: e?.message }));
 
