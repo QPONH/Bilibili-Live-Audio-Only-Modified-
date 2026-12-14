@@ -2,7 +2,7 @@
 // @name         Bilibili Live Audio Only 1.4.50
 // @name:zh-CN   哔哩哔哩直播纯音频模式 1.4.50
 // @namespace    https://bilibili-live-audio-only.userscript.local/
-// @version      1.4.50
+// @version      1.4.53
 // @description  Audio-only Bilibili live. Compact panel, enlarge chat 0-100, font scale, auto FS, hide cover, screenshots, traffic, flv.js fallbacks.
 // @description:zh-CN 哔哩哔哩直播纯音频。折叠条；Chat放大0-100；字号可调；自动全屏；隐藏封面；截图；流量显示等。
 // @author       天冰致琴
@@ -108,7 +108,7 @@
     }
     (console[level] || console.log).call(console, line);
   };
-  log('info', '脚本已加载', { version: '1.4.50', roomId: state.roomId });
+  log('info', '脚本已加载', { version: '1.4.53', roomId: state.roomId });
 
   function getRoomId() {
     const m = location.pathname.match(/^\/(?:blanc\/)?(\d+)(?:\/|$)/);
@@ -578,46 +578,104 @@
       }, ms);
     }
   }
-  function enterWebFullscreen(player = state.livePlayer || getLivePlayer()) {
-    if (!state.autoFullscreen) return false;
-    let ok = false;
-    try {
-      if (player?.setFullscreenStatus) {
-        player.setFullscreenStatus(1);
-        ok = true;
-      }
-    } catch {}
-    // 兜底：部分环境下内部 API 不生效，尝试点击网页全屏按钮或容器
-    try {
-      const candidates = [
-        document.querySelector('#live-player [aria-label="网页全屏"]'),
-        document.querySelector('[aria-label="网页全屏"]'),
-        document.querySelector('.web-fullscreen-icon, .web-fullscreen-btn, [class*="web-full"], [class*="fullscreen-web"]'),
-        document.querySelector('#businessContainerElement'),
-      ].filter(Boolean);
-      for (const el of candidates) {
-        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-        // 直播间有时需要双击容器
-        if (el.id === 'businessContainerElement' || /business|container/i.test(el.id || el.className || '')) {
-          el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, view: window }));
-        }
-        ok = true;
-        break;
-      }
-    } catch {}
-    return ok;
-  }
-  /** 多次尝试进入网页全屏，解决“有时不生效、刷新才好”的问题 */
-  function scheduleWebFullscreen(player, gen) {
-    if (!state.autoFullscreen) return;
-    const tryOnce = () => {
-      if (gen !== state.generation || (!state.enabled && !state.connecting)) return;
-      enterWebFullscreen(player || state.livePlayer || getLivePlayer());
-    };
-    tryOnce();
-    for (const ms of [250, 700, 1600, 3200, 5500]) {
-      setTimeout(tryOnce, ms);
+  // B 站网页模式保留右侧聊天区。停流后原生控制栏可能已卸载。
+  let cancelWebFs = () => {};
+  const modeControls = '#web-player-controller-wrap-el .right-area > .tip-wrap';
+  const modeLabel = ['网页模式','进入网页模式','网页全屏','进入网页全屏']
+    .flatMap(s => ['aria-label','title','data-title'].map(a => '[' + a + '="' + s + '"]')).join(',');
+
+  function scheduleWebFullscreen() {
+    cancelWebFs();
+    const room = state.roomId;
+    if (!state.autoFullscreen || !room) return;
+    const html = document.documentElement;
+    let timer, exit, observer, ready, stable, attempted, probe, probeTime;
+    const deadline = performance.now() + 30000;
+    function stop() {
+      clearTimeout(timer);
+      observer?.disconnect();
+      if (probe && probeTime !== Infinity) probe.dispatchEvent(new MouseEvent('mouseleave',{view:window}));
+      html.classList.remove('blao-web-mode');
+      exit?.remove();
+      window.removeEventListener('keydown', manual, true);
+      window.removeEventListener('click', manual, true);
+      window.removeEventListener('dblclick', manual, true);
+      cancelWebFs = () => {};
     }
+    function manual(e) {
+      if (!e.isTrusted) return;
+      if (e.type === 'keydown') {
+        if (e.key === 'Escape') stop();
+        return;
+      }
+      if (e.type === 'dblclick' && e.target.closest?.('#live-player')) return stop();
+      if (e.target.closest?.(modeLabel + ',#web-player-controller-wrap-el .right-area .tip-wrap:nth-child(-n+2)')) stop();
+    }
+    function fallback() {
+      clearTimeout(timer);
+      html.classList.add('blao-web-mode');
+      exit = document.createElement('button');
+      exit.id = 'blao-mode-exit';
+      exit.textContent = '退出网页模式 (Esc)';
+      exit.onclick = stop;
+      document.body.appendChild(exit);
+      observer = new MutationObserver(() => {
+        if (document.body.classList.contains('player-full-win')) stop();
+      });
+      observer.observe(document.body, {attributes:true,attributeFilter:['class']});
+      log('info','已使用左右分栏网页模式', {room});
+    }
+    function check() {
+      if (!state.autoFullscreen || getRoomId() !== room || document.fullscreenElement) return stop();
+      const now = performance.now();
+      const box = document.querySelector('#live-player');
+      const aside = getChatAside();
+      const p = box?.getBoundingClientRect(), a = aside?.getBoundingClientRect();
+      const split = p && a && p.width > 0 && a.width > 0 &&
+        Math.abs(p.left) < 6 && Math.abs(p.top) < 6 && Math.abs(a.top) < 6 &&
+        Math.abs(a.right-innerWidth) < 6 && Math.abs(p.right-a.left) < 6 &&
+        p.height >= innerHeight-6 && a.height >= innerHeight-6;
+      const native = document.body.classList.contains('player-full-win');
+      if (native || split) {
+        if (probe && probeTime !== Infinity) {
+          probe.dispatchEvent(new MouseEvent('mouseleave',{view:window}));
+          probeTime = Infinity;
+        }
+        stable ??= now;
+        if (now - stable >= 4000 || now >= deadline) return stop();
+      } else {
+        if (stable != null) stable = ready = attempted = probe = null;
+        if (box && aside && p.width && p.height) {
+          ready ??= now;
+          // 控制栏按需加载。只点击标签确认过的网页模式，避免误点系统全屏。
+          if (attempted == null) {
+            const controls = [...box.querySelectorAll(modeControls)];
+            const tip = controls.find(el => /^(进入)?网页(模式|全屏)$/.test(el.querySelector('.tip')?.textContent.trim()));
+            const btn = box.querySelector(modeLabel) || tip?.querySelector('.icon');
+            if (btn) {
+              attempted = now;
+              btn.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));
+            } else if (controls[1] && !probe) {
+              probe = controls[1];
+              probeTime = now;
+              probe.dispatchEvent(new MouseEvent('mouseenter',{view:window}));
+            }
+          }
+          if (probe && now - probeTime >= 650) {
+            probe.dispatchEvent(new MouseEvent('mouseleave',{view:window}));
+            probeTime = Infinity;
+          }
+          if ((now - ready >= 2000 && (attempted == null || now - attempted >= 1200)) || now >= deadline) return fallback();
+        }
+        if (now >= deadline) { log('warn','网页模式未找到播放器或聊天区',{room}); return stop(); }
+      }
+      timer = setTimeout(check, 200);
+    }
+    cancelWebFs = stop;
+    window.addEventListener('keydown', manual, true);
+    window.addEventListener('click', manual, true);
+    window.addEventListener('dblclick', manual, true);
+    timer = setTimeout(check, 0);
   }
 
   // ---- 播放器内音频条 ----
@@ -1010,15 +1068,12 @@
         state.livePlayer = livePlayer;
         syncVolumeFromNative();
         stopNativePlayer(); // 尽早停视频流
-        // 全屏放在停流后，并用多次重试提高成功率
-        scheduleWebFullscreen(livePlayer, gen);
         url = await getAudioOnlyUrl(state.roomId);
         if (gen !== state.generation || !state.connecting) return;
       } else {
         [url, livePlayer] = await Promise.all([getAudioOnlyUrl(state.roomId), waitForLivePlayer()]);
         if (gen !== state.generation) return;
         state.livePlayer = livePlayer;
-        scheduleWebFullscreen(livePlayer, gen);
         syncVolumeFromNative();
       }
       setStatus('正在缓冲纯音频…', 'warning');
@@ -1026,7 +1081,6 @@
       await waitForAudioBuffer(media);
       if (gen !== state.generation) return;
       if (!state.nativeStopped) {
-        scheduleWebFullscreen(livePlayer, gen);
         stopNativePlayer();
       }
       state.enabled = true;
@@ -1034,8 +1088,6 @@
       applyCover();
       updateAudioToolbar();
       await playAudioMedia();
-      // 播放成功后再补一次全屏，部分环境需等管道就绪
-      scheduleWebFullscreen(livePlayer, gen);
       startWatchdog();
       scheduleNativeGuard(gen);
       scheduleRefresh(gen);
@@ -1263,7 +1315,7 @@
   autoFsBtn.id = 'blao-auto-fs-button';
   autoFsBtn.type = 'button';
   const updateAutoFsBtn = () => {
-    autoFsBtn.textContent = `自动网页全屏：${state.autoFullscreen ? '已开启' : '已关闭'}`;
+    autoFsBtn.textContent = `自动网页模式：${state.autoFullscreen ? '已开启' : '已关闭'}`;
   };
   updateAutoFsBtn();
   const hideCoverBtn = document.createElement('button');
@@ -1499,6 +1551,29 @@ html.blao-chat-enlarged .icon-right-part>*{
 .blao-setting-row{display:grid;grid-template-columns:minmax(0,1fr) 54px 20px;gap:4px;margin:5px 0;color:#ddd;font-size:11px}
 .blao-setting-row input{box-sizing:border-box;width:54px;border:1px solid rgba(255,255,255,.22);border-radius:4px;padding:3px;background:rgba(0,0,0,.35);color:#fff;font:inherit}
 #blao-traffic{margin-top:5px;color:#9bdcff;font-size:12px;font-variant-numeric:tabular-nums}
+html.blao-web-mode{--blao-side:min(300px,45vw)}
+html.blao-web-mode,html.blao-web-mode body{overflow:hidden!important}
+html.blao-web-mode .app-content{z-index:2147482000!important}
+html.blao-web-mode #player-ctnr{z-index:2147481000!important}
+html.blao-web-mode :is(#fullscreen-container,#live-player-ctnr),
+html.blao-web-mode body:not(:has(#live-player-ctnr)) #live-player{
+ position:fixed!important;inset:0 var(--blao-side) 0 0!important;width:calc(100vw - var(--blao-side))!important;height:100vh!important;
+ min-width:0!important;max-width:none!important;max-height:none!important;margin:0!important;transform:none!important;
+ box-sizing:border-box!important;background:#000!important;z-index:2147482000!important
+}
+html.blao-web-mode #fullscreen-container .player-section,html.blao-web-mode #live-player-ctnr #live-player{width:100%!important;height:100%!important}
+html.blao-web-mode #gift-control-vm{display:none!important}
+html.blao-web-mode :is(#aside-area-vm,.aside-area,#aside-area){
+ position:fixed!important;inset:0 0 0 auto!important;width:var(--blao-side)!important;height:100vh!important;
+ min-width:0!important;max-width:none!important;max-height:none!important;margin:0!important;transform:none!important;
+ box-sizing:border-box!important;display:flex!important;flex-direction:column!important;overflow:hidden!important;
+ z-index:2147483000!important;background:var(--bg1,#18181b)!important
+}
+html.blao-web-mode :is(#rank-list-vm,#chat-control-panel-vm){flex:0 0 auto!important}
+html.blao-web-mode .chat-history-panel{flex:1 1 auto!important;min-height:0!important;height:auto!important;overflow:hidden!important}
+html.blao-web-mode .chat-history-list{height:100%!important;overflow-y:auto!important}
+#blao-mode-exit{position:fixed;z-index:2147483646;top:10px;left:calc((100vw - var(--blao-side))/2);transform:translateX(-50%);border:none;border-radius:6px;background:#202025cc;color:white;padding:6px 10px;cursor:pointer;opacity:.25;font:13px sans-serif}
+#blao-mode-exit:hover,#blao-mode-exit:focus{opacity:1}
 #live-player.blao-active{position:relative!important;background-color:#000!important;isolation:isolate!important}
 #blao-cover-layer{position:absolute!important;inset:0!important;z-index:3!important;pointer-events:none!important;background-color:#000!important;background-position:center!important;background-repeat:no-repeat!important;background-size:contain!important}
 /* 仅抬高弹幕层；视频/渲染 canvas 不抬高，避免末帧盖住封面 */
@@ -1675,13 +1750,14 @@ html.blao-chat-enlarged .icon-right-part>*{
       }
     );
     menuFsId = GM_registerMenuCommand(
-      state.autoFullscreen ? '自动网页全屏：已开启（点击关闭）' : '自动网页全屏：已关闭（点击开启）',
+      state.autoFullscreen ? '自动网页模式：已开启（点击关闭）' : '自动网页模式：已关闭（点击开启）',
       () => {
         state.autoFullscreen = !state.autoFullscreen;
         GM_setValue('autoFullscreen', state.autoFullscreen);
+        scheduleWebFullscreen();
         updateAutoFsBtn();
         refreshMenus(true);
-        setStatus(state.autoFullscreen ? '已开启自动网页全屏' : '已关闭自动网页全屏', 'success');
+        setStatus(state.autoFullscreen ? '已开启自动网页模式' : '已关闭自动网页模式', 'success');
       }
     );
     menuCoverId = GM_registerMenuCommand(
@@ -1886,9 +1962,10 @@ html.blao-chat-enlarged .icon-right-part>*{
   autoFsBtn.addEventListener('click', () => {
     state.autoFullscreen = !state.autoFullscreen;
     GM_setValue('autoFullscreen', state.autoFullscreen);
+    scheduleWebFullscreen();
     updateAutoFsBtn();
     refreshMenus(true);
-    setStatus(state.autoFullscreen ? '已开启自动网页全屏' : '已关闭自动网页全屏', 'success');
+    setStatus(state.autoFullscreen ? '已开启自动网页模式' : '已关闭自动网页模式', 'success');
   });
   hideCoverBtn.addEventListener('click', () => {
     state.hideCover = !state.hideCover;
@@ -1949,14 +2026,7 @@ html.blao-chat-enlarged .icon-right-part>*{
   }
 
   mountUi();
-  if (state.autoFullscreen) {
-    waitForLivePlayer().then(p => {
-      enterWebFullscreen(p);
-      // 页面刚加载时 API 常未就绪，稍后多试几次
-      setTimeout(() => enterWebFullscreen(p), 800);
-      setTimeout(() => enterWebFullscreen(p), 2000);
-    }).catch(() => {});
-  }
+  scheduleWebFullscreen();
   refreshMenus(true);
   ensureFlvjs().then(() => log('info', 'flv.js 预加载完成')).catch(e => log('warn', 'flv.js 预加载未成功', { message: e?.message }));
 
@@ -1976,12 +2046,14 @@ html.blao-chat-enlarged .icon-right-part>*{
     lastRoom = next;
     if (state.enabled || state.connecting) disableAudioOnly();
     state.roomId = next;
+    scheduleWebFullscreen();
     state.coverUrl = '';
     setStatus(`房间 ${state.roomId} · 视频模式`);
     applyCover();
   }, 1000);
 
   window.addEventListener('beforeunload', () => {
+    cancelWebFs();
     state.generation += 1;
     clearReconnect();
     stopWatchdog();
